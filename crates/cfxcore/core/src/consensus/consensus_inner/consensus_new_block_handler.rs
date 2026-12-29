@@ -30,7 +30,11 @@ use std::{
     cmp::{max, min},
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     slice::Iter,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 pub struct ConsensusNewBlockHandler {
@@ -52,6 +56,15 @@ pub struct ConsensusNewBlockHandler {
     node_type: NodeType,
 
     pivot_hint: Option<Arc<PivotHint>>,
+
+    /// Target height while `construct_pivot_state` is executing; `0` when idle.
+    construct_pivot_state_target_height: Arc<AtomicU64>,
+}
+
+struct ResetOnDrop<'a>(&'a AtomicU64);
+
+impl Drop for ResetOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(0, Ordering::Relaxed); }
 }
 
 /// ConsensusNewBlockHandler contains all sub-routines for handling new arriving
@@ -64,6 +77,7 @@ impl ConsensusNewBlockHandler {
         statistics: SharedStatistics, notifications: Arc<Notifications>,
         node_type: NodeType, pos_verifier: Arc<PosVerifier>,
         pivot_hint: Option<Arc<PivotHint>>,
+        construct_pivot_state_target_height: Arc<AtomicU64>,
     ) -> Self {
         let epochs_sender = notifications.epochs_ordered.clone();
         let blame_verifier =
@@ -80,6 +94,7 @@ impl ConsensusNewBlockHandler {
             blame_verifier,
             node_type,
             pivot_hint,
+            construct_pivot_state_target_height,
         }
     }
 
@@ -1508,11 +1523,33 @@ impl ConsensusNewBlockHandler {
                     // make sure state execution is finished before setting
                     // lower_bound
                     // to the new_checkpoint_era_genesis.
+                    let stable_hash = inner.arena[stable_arena_index].hash;
+                    let need_wait = !self.data_man.epoch_executed(&stable_hash);
+                    let wait_start = need_wait.then(|| {
+                        info!(
+                            "Waiting for epoch execution to reach stable height {} (executed: {}, best_epoch: {}, exec_queue: {})",
+                            new_stable_height,
+                            self.data_man
+                                .state_availability_boundary
+                                .read()
+                                .upper_bound,
+                            inner.best_epoch_number(),
+                            self.executor.pending_epoch_count(),
+                        );
+                        Instant::now()
+                    });
                     self.executor
-                        .wait_for_result(inner.arena[stable_arena_index].hash)
+                        .wait_for_result(stable_hash)
                         .expect(
                             "Execution state of the pivot chain is corrupted!",
                         );
+                    if let Some(start) = wait_start {
+                        info!(
+                            "Finished waiting for epoch execution at stable height {} in {:?}",
+                            new_stable_height,
+                            start.elapsed(),
+                        );
+                    }
                     inner
                         .compute_state_valid_and_blame_info(
                             stable_arena_index,
@@ -2028,7 +2065,40 @@ impl ConsensusNewBlockHandler {
         );
 
         let confirmed_epoch_num = meter.get_confirmed_epoch_num();
-        for pivot_index in start_pivot_index + 1..end_index {
+        let loop_start = start_pivot_index + 1;
+        let end_height = if loop_start < end_index {
+            inner.arena[inner.pivot_chain[end_index - 1]].height
+        } else {
+            0
+        };
+        let start_height = if loop_start < end_index {
+            inner.arena[inner.pivot_chain[loop_start]].height
+        } else {
+            0
+        };
+        let compute_from_height = if start_compute_epoch_pivot_index < end_index
+        {
+            inner.arena[inner.pivot_chain[start_compute_epoch_pivot_index]]
+                .height
+        } else {
+            end_height
+        };
+        let epochs_to_compute =
+            end_index.saturating_sub(start_compute_epoch_pivot_index) as u64;
+        if end_height > 0 {
+            self.construct_pivot_state_target_height
+                .store(end_height, Ordering::Relaxed);
+        }
+        let _reset_target =
+            ResetOnDrop(&self.construct_pivot_state_target_height);
+        info!(
+            "construct_pivot_state: start_height={}, compute_from_height={}, end_height={}, epochs_to_compute={}",
+            start_height, compute_from_height, end_height, epochs_to_compute,
+        );
+        let construct_start = Instant::now();
+        let mut last_log = construct_start;
+        let mut computed: u64 = 0;
+        for pivot_index in loop_start..end_index {
             let pivot_arena_index = inner.pivot_chain[pivot_index];
             let pivot_hash = inner.arena[pivot_arena_index].hash;
             let height = inner.arena[pivot_arena_index].height;
@@ -2051,7 +2121,7 @@ impl ConsensusNewBlockHandler {
                     .upper_bound += 1;
             }
 
-            info!(
+            debug!(
                 "construct_pivot_state: index {} height {} compute_epoch {}.",
                 pivot_index, height, compute_epoch,
             );
@@ -2065,7 +2135,7 @@ impl ConsensusNewBlockHandler {
                     max_snapshot_epoch_index_has_mpt.map_or(true, |idx| {
                         pivot_index > idx + snapshot_epoch_count as usize
                     });
-                info!(
+                debug!(
                     "compute epoch recovery flag {}",
                     recover_mpt_during_construct_pivot_state
                 );
@@ -2080,6 +2150,36 @@ impl ConsensusNewBlockHandler {
                     None,
                     recover_mpt_during_construct_pivot_state,
                 );
+                computed += 1;
+                if last_log.elapsed() >= Duration::from_secs(5) {
+                    let elapsed = construct_start.elapsed().as_secs_f64();
+                    let rate = if elapsed > 0.0 {
+                        computed as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+                    let pct = if epochs_to_compute > 0 {
+                        100.0 * computed as f64 / epochs_to_compute as f64
+                    } else {
+                        100.0
+                    };
+                    let eta = if rate > 0.0 && computed < epochs_to_compute {
+                        format!(
+                            ", ETA: {}",
+                            crate::sync::format_duration(
+                                ((epochs_to_compute - computed) as f64 / rate)
+                                    as u64
+                            )
+                        )
+                    } else {
+                        String::new()
+                    };
+                    info!(
+                        "construct_pivot_state progress: {}/{} epochs ({:.1}%), height: {}/{}, rate: {:.1}/s{}",
+                        computed, epochs_to_compute, pct, height, end_height, rate, eta
+                    );
+                    last_log = Instant::now();
+                }
 
                 // Remove old-pivot state during start up to save disk,
                 // otherwise, all state will be keep till normal phase, this
@@ -2116,6 +2216,12 @@ impl ConsensusNewBlockHandler {
                 }
             }
         }
+        info!(
+            "construct_pivot_state: finished computing {} epochs (up to height {}) in {:?}",
+            computed,
+            end_height,
+            construct_start.elapsed(),
+        );
 
         inner
             .data_man

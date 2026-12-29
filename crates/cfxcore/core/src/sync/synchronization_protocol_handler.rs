@@ -17,7 +17,8 @@ use crate::{
             StatusV3, TransactionDigests,
         },
         request_manager::{try_get_block_hashes, Request},
-        state::SnapshotChunkSync,
+        state::{SnapshotChunkSync, SnapshotSyncStage},
+        sync_progress::format_duration,
         synchronization_graph::BlockHeaderInsertionResult,
         synchronization_phases::{SyncPhaseType, SynchronizationPhaseManager},
         synchronization_state::PeerFilter,
@@ -29,7 +30,10 @@ use crate::{
     ConsensusGraph, NodeType,
 };
 use cfx_internal_common::ChainIdParamsDeprecated;
-use cfx_parameters::{block::MAX_BLOCK_SIZE_IN_BYTES, sync::*};
+use cfx_parameters::{
+    block::MAX_BLOCK_SIZE_IN_BYTES, consensus::DEFERRED_STATE_EPOCH_COUNT,
+    sync::*,
+};
 use cfx_types::H256;
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use malloc_size_of::{new_malloc_size_ops, MallocSizeOf};
@@ -870,6 +874,13 @@ impl SynchronizationProtocolHandler {
                 return;
             } else {
                 // Restart from `my_best_epoch` to fix possible problems.
+                info!(
+                    "Epoch sync gap stall timeout ({}s) at best_epoch={}, latest_requested={}, retry={}, restarting epoch requests",
+                    EPOCH_SYNC_RESTART_TIMEOUT_S,
+                    my_best_epoch,
+                    latest_requested_epoch,
+                    retry_count,
+                );
                 latest_requested_epoch = my_best_epoch;
                 if retry_count < EPOCH_SYNC_MAX_RETRY_COUNT {
                     retry_count += 1;
@@ -1654,6 +1665,330 @@ impl SynchronizationProtocolHandler {
 
     fn log_statistics(&self) { self.graph.log_statistics(); }
 
+    fn log_sync_status(&self) {
+        let phase = self.phase_manager.get_current_phase().phase_type();
+        let best_epoch = self.graph.consensus.best_epoch_number();
+        let executed_epoch = self.graph.consensus.executed_epoch_number();
+        let (total_peers, normal_peers) = self.syn.peer_counts();
+        let peers_str =
+            format!("peers: {}(normal={})", total_peers, normal_peers);
+        let (not_ready, pos_not_ready, missing_bodies) =
+            self.graph.frontier_and_body_counts().unwrap_or((0, 0, 0));
+
+        if phase == SyncPhaseType::Normal {
+            let exec_str =
+                if executed_epoch + DEFERRED_STATE_EPOCH_COUNT < best_epoch {
+                    format!(
+                        ", executed: {} (lag: {}, exec_queue: {})",
+                        executed_epoch,
+                        best_epoch.saturating_sub(executed_epoch),
+                        self.graph.consensus.pending_execution_epoch_count(),
+                    )
+                } else {
+                    String::new()
+                };
+            info!(
+                "Catch-up mode: false, latest epoch: {} missing_bodies: {}{}, {}",
+                best_epoch, missing_bodies, exec_str, peers_str,
+            );
+            return;
+        }
+
+        let median_epoch = self.syn.median_epoch_from_normal_peers();
+        let consensus_queue = self.graph.consensus_unprocessed_count();
+        let consensus_draining = self.graph.consensus_channel_pending_count();
+
+        let queue_str = if consensus_queue > 0 {
+            if consensus_draining > 0 {
+                format!(
+                    ", consensus_queue: {} (draining: {})",
+                    consensus_queue, consensus_draining
+                )
+            } else {
+                format!(", consensus_queue: {}", consensus_queue)
+            }
+        } else {
+            String::new()
+        };
+
+        let format_pos = || -> String {
+            match self.graph.pos_progress() {
+                Some(p) => {
+                    let pivot_height = self
+                        .graph
+                        .data_man
+                        .block_height_by_hash(&p.pivot_decision)
+                        .map_or("unknown".to_string(), |h| h.to_string());
+                    format!(
+                        ", pos(epoch: {}, round: {}, pivot_height: {})",
+                        p.epoch, p.round, pivot_height
+                    )
+                }
+                None => ", pos(not started)".to_string(),
+            }
+        };
+
+        let format_pipeline = |include_blocks: bool, show_pos_if_idle: bool| {
+            let mut extra = String::new();
+            if let Some((latest_req, req_time, _, retry_count)) =
+                self.latest_epoch_requested.try_lock().map(|g| *g)
+            {
+                if latest_req > 0 {
+                    extra.push_str(&format!(", requested: {}", latest_req));
+                    let sync_max_gap = EPOCH_SYNC_MAX_GAP_START
+                        + EPOCH_SYNC_MAX_GAP_INCREASE * retry_count;
+                    if latest_req >= best_epoch + sync_max_gap {
+                        let wait = EPOCH_SYNC_RESTART_TIMEOUT_S
+                            .saturating_sub(req_time.elapsed().as_secs());
+                        extra.push_str(&format!(" (gap_wait: {})", format_duration(wait)));
+                    }
+                }
+            }
+
+            let e_in = self.request_manager.num_epochs_in_flight();
+            let h_in = self.request_manager.num_headers_in_flight();
+            let b_in = if include_blocks {
+                self.request_manager.num_blocks_in_flight()
+            } else {
+                0
+            };
+            let w_in = self.request_manager.num_waiting_requests();
+            if e_in > 0 || h_in > 0 || b_in > 0 || w_in > 0 {
+                let mut parts = Vec::new();
+                if e_in > 0 {
+                    parts.push(format!("epochs: {}", e_in));
+                }
+                if h_in > 0 {
+                    parts.push(format!("headers: {}", h_in));
+                }
+                if b_in > 0 {
+                    parts.push(format!("blocks: {}", b_in));
+                }
+                if w_in > 0 {
+                    parts.push(format!("waiting: {}", w_in));
+                }
+                extra.push_str(&format!(", in_flight({})", parts.join(", ")));
+            }
+
+            if not_ready > 0 {
+                extra.push_str(&format!(", not_ready: {}", not_ready));
+            }
+            if pos_not_ready > 0 {
+                extra.push_str(&format!(", pos_pending: {}", pos_not_ready));
+                extra.push_str(&format_pos());
+            } else if show_pos_if_idle {
+                extra.push_str(&format_pos());
+            }
+            extra
+        };
+
+        let format_epoch_progress = || -> (String, f64) {
+            match median_epoch {
+                Some(target) if target > 0 => {
+                    self.graph.sync_progress.set_current(best_epoch);
+                    self.graph.sync_progress.set_total(target);
+                    self.graph.sync_progress.update_rate();
+                    let snap = self.graph.sync_progress.snapshot();
+                    let remaining = target.saturating_sub(best_epoch);
+                    let pct = snap.phase_pct().unwrap_or(100.0);
+                    let eta_str = match snap.eta_secs {
+                        Some(secs) if secs > 0 => {
+                            format!(", ETA: {}", format_duration(secs))
+                        }
+                        _ => String::new(),
+                    };
+                    (
+                        format!(
+                            "target: {} (remaining: {}, {:.1}%, rate: {:.1}/s{})",
+                            target, remaining, pct, snap.rate, eta_str
+                        ),
+                        snap.rate,
+                    )
+                }
+                _ => ("waiting for normal peers".to_string(), 0.0),
+            }
+        };
+
+        match phase {
+            SyncPhaseType::CatchUpRecoverBlockHeaderFromDB => {
+                self.graph.sync_progress.update_rate();
+                let snap = self.graph.sync_progress.snapshot();
+                let progress_str = if snap.total > 0 {
+                    let pct = snap.phase_pct().unwrap_or(0.0);
+                    let eta_str = match snap.eta_secs {
+                        Some(secs) if secs > 0 => {
+                            format!(", ETA: {}", format_duration(secs))
+                        }
+                        _ => String::new(),
+                    };
+                    format!(
+                        "recovered: {}/{} ({:.1}%, rate: {:.0}/s{})",
+                        snap.current, snap.total, pct, snap.rate, eta_str
+                    )
+                } else if snap.current > 0 {
+                    format!(
+                        "processed: {}, rate: {:.0}/s",
+                        snap.current, snap.rate
+                    )
+                } else {
+                    "starting".to_string()
+                };
+                let pos_str = if pos_not_ready > 0 {
+                    format!(", pos_pending: {}{}", pos_not_ready, format_pos())
+                } else {
+                    String::new()
+                };
+                info!(
+                    "Catch-up mode: true, latest epoch: {} missing_bodies: {}, phase: {}, {}{}{}, {}",
+                    best_epoch, missing_bodies, phase, progress_str, queue_str, pos_str, peers_str,
+                );
+            }
+            SyncPhaseType::CatchUpSyncBlockHeader => {
+                let (epoch_str, rate) = format_epoch_progress();
+                let extra = format_pipeline(false, rate == 0.0);
+                info!(
+                    "Catch-up mode: true, latest epoch: {} missing_bodies: {}, phase: {}, {}{}{}, {}",
+                    best_epoch, missing_bodies, phase, epoch_str, extra, queue_str, peers_str,
+                );
+            }
+            SyncPhaseType::CatchUpCheckpoint => {
+                let stage_str = match self.state_sync.progress_stage() {
+                    Some(SnapshotSyncStage::RequestingCandidates {
+                        pending_peers,
+                    }) => format!(
+                        "[RequestingCandidates, pending_peers: {}]",
+                        pending_peers
+                    ),
+                    Some(SnapshotSyncStage::StartCandidateSync) => {
+                        "[StartCandidateSync]".to_string()
+                    }
+                    Some(SnapshotSyncStage::DownloadingManifest {
+                        chunk_boundaries,
+                        active_peers,
+                        elapsed_secs,
+                    }) => format!(
+                        "[DownloadingManifest, chunks_discovered: {}, active_peers: {}, elapsed: {}]",
+                        chunk_boundaries,
+                        active_peers,
+                        format_duration(elapsed_secs),
+                    ),
+                    Some(SnapshotSyncStage::DownloadingChunks {
+                        downloaded,
+                        total,
+                        in_flight,
+                        active_peers,
+                        ..
+                    }) => {
+                        self.graph
+                            .sync_progress
+                            .set_current(downloaded as u64);
+                        self.graph.sync_progress.set_total(total as u64);
+                        self.graph.sync_progress.update_rate();
+                        let snap = self.graph.sync_progress.snapshot();
+                        let pct = snap.phase_pct().unwrap_or(0.0);
+                        let eta_str = match snap.eta_secs {
+                            Some(secs) if secs > 0 => {
+                                format!(", ETA: {}", format_duration(secs))
+                            }
+                            _ => String::new(),
+                        };
+                        format!(
+                            "[DownloadingChunks, chunks: {}/{} ({:.1}%), in_flight: {}, active_peers: {}, rate: {:.1}/s{}]",
+                            downloaded, total, pct, in_flight, active_peers, snap.rate, eta_str,
+                        )
+                    }
+                    Some(SnapshotSyncStage::FinalizingRestoration) => {
+                        "[FinalizingRestoration]".to_string()
+                    }
+                    Some(SnapshotSyncStage::Completed) => {
+                        "[Completed]".to_string()
+                    }
+                    Some(SnapshotSyncStage::Inactive) => {
+                        "[Inactive]".to_string()
+                    }
+                    Some(SnapshotSyncStage::Invalid) => "[Invalid]".to_string(),
+                    None => "[Busy]".to_string(),
+                };
+                info!(
+                    "Catch-up mode: true, latest epoch: {} missing_bodies: {}, phase: {} {}{}, {}",
+                    best_epoch, missing_bodies, phase, stage_str, queue_str, peers_str,
+                );
+            }
+            SyncPhaseType::CatchUpFillBlockBodyPhase => {
+                let construct_target =
+                    self.graph.consensus.construct_pivot_state_target_height();
+                if construct_target > 0 {
+                    self.graph.exec_progress.set_current(executed_epoch);
+                    self.graph.exec_progress.set_total(construct_target);
+                    self.graph.exec_progress.update_rate();
+                    let snap = self.graph.exec_progress.snapshot();
+                    let pct = snap.phase_pct().unwrap_or(0.0);
+                    let eta_str = match snap.eta_secs {
+                        Some(secs) if secs > 0 => {
+                            format!(", ETA: {}", format_duration(secs))
+                        }
+                        _ => String::new(),
+                    };
+                    info!(
+                        "Catch-up mode: true, latest epoch: {} missing_bodies: {}, phase: {} [ConstructPivotState], executed: {}/{} ({:.1}%, rate: {:.1}/s{}), {}",
+                        best_epoch, missing_bodies, phase, executed_epoch, construct_target, pct, snap.rate, eta_str, peers_str,
+                    );
+                } else {
+                    let total = self.graph.sync_progress.total();
+                    let downloaded = total.saturating_sub(missing_bodies as u64);
+                    self.graph.sync_progress.set_current(downloaded);
+                    self.graph.sync_progress.update_rate();
+                    let snap = self.graph.sync_progress.snapshot();
+                    let pct = snap.phase_pct().unwrap_or(0.0);
+                    let eta_str = match snap.eta_secs {
+                        Some(secs) if secs > 0 => {
+                            format!(", ETA: {}", format_duration(secs))
+                        }
+                        _ => String::new(),
+                    };
+                    let b_in = self.request_manager.num_blocks_in_flight();
+                    info!(
+                        "Catch-up mode: true, latest epoch: {} missing_bodies: {}, phase: {}, bodies: {}/{} ({:.1}%, in_flight: {}, rate: {:.1}/s{}), {}",
+                        best_epoch, missing_bodies, phase, downloaded, total, pct, b_in, snap.rate, eta_str, peers_str,
+                    );
+                }
+            }
+            SyncPhaseType::CatchUpSyncBlock => {
+                let (epoch_str, rate) = format_epoch_progress();
+                let exec_queue =
+                    self.graph.consensus.pending_execution_epoch_count();
+                let exec_str = if executed_epoch + DEFERRED_STATE_EPOCH_COUNT
+                    < best_epoch
+                    || exec_queue > 0
+                {
+                    self.graph.exec_progress.set_current(executed_epoch);
+                    self.graph.exec_progress.set_total(best_epoch);
+                    self.graph.exec_progress.update_rate();
+                    let snap = self.graph.exec_progress.snapshot();
+                    let lag = best_epoch.saturating_sub(executed_epoch);
+                    let eta_str = match snap.eta_secs {
+                        Some(secs) if secs > 0 => {
+                            format!(", exec_ETA: {}", format_duration(secs))
+                        }
+                        _ => String::new(),
+                    };
+                    format!(
+                        ", executed: {}/{} (lag: {}, exec_rate: {:.1}/s{}, exec_queue: {})",
+                        executed_epoch, best_epoch, lag, snap.rate, eta_str, exec_queue
+                    )
+                } else {
+                    String::new()
+                };
+                let extra = format_pipeline(true, rate == 0.0);
+                info!(
+                    "Catch-up mode: true, latest epoch: {} missing_bodies: {}, phase: {}, {}{}{}{}, {}",
+                    best_epoch, missing_bodies, phase, epoch_str, exec_str, extra, queue_str, peers_str,
+                );
+            }
+            SyncPhaseType::Normal => unreachable!(),
+        }
+    }
+
     fn update_total_weight_delta_heartbeat(&self) {
         self.graph.update_total_weight_delta_heartbeat();
     }
@@ -1668,6 +2003,12 @@ impl SynchronizationProtocolHandler {
                     let next_phase_type = current_phase.next(io, self);
                     if current_phase.phase_type() != next_phase_type {
                         // Phase changed
+                        info!(
+                            "Sync phase transition: {} -> {} (epoch: {})",
+                            current_phase.phase_type(),
+                            next_phase_type,
+                            self.graph.consensus.best_epoch_number(),
+                        );
                         self.phase_manager.change_phase_to(
                             next_phase_type,
                             io,
@@ -1699,13 +2040,6 @@ impl SynchronizationProtocolHandler {
                 need_notify.push(*peer);
             }
         }
-        info!(
-            "Catch-up mode: {}, latest epoch: {} missing_bodies: {}",
-            catch_up_mode,
-            self.graph.consensus.best_epoch_number(),
-            self.graph.inner.read().block_to_fill_set.len()
-        );
-
         DynamicCapability::NormalPhase(!catch_up_mode)
             .broadcast_with_peers(io, need_notify);
     }
@@ -1978,6 +2312,7 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
                 self.update_sync_phase(io);
             }
             LOG_STATISTIC_TIMER => {
+                self.log_sync_status();
                 self.log_statistics();
             }
             TOTAL_WEIGHT_IN_PAST_TIMER => {

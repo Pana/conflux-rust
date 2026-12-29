@@ -41,6 +41,29 @@ pub enum SyncPhaseType {
     Normal = 5,
 }
 
+impl std::fmt::Display for SyncPhaseType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncPhaseType::CatchUpRecoverBlockHeaderFromDB => {
+                write!(f, "RecoverHeaderFromDB (1/5)")
+            }
+            SyncPhaseType::CatchUpSyncBlockHeader => {
+                write!(f, "SyncBlockHeader (2/5)")
+            }
+            SyncPhaseType::CatchUpCheckpoint => {
+                write!(f, "SyncCheckpoint (3/5)")
+            }
+            SyncPhaseType::CatchUpFillBlockBodyPhase => {
+                write!(f, "FillBlockBody (4/5)")
+            }
+            SyncPhaseType::CatchUpSyncBlock => {
+                write!(f, "SyncBlock (5/5)")
+            }
+            SyncPhaseType::Normal => write!(f, "Normal"),
+        }
+    }
+}
+
 pub trait SynchronizationPhaseTrait: Send + Sync {
     fn name(&self) -> &'static str;
     fn phase_type(&self) -> SyncPhaseType;
@@ -212,6 +235,7 @@ impl SynchronizationPhaseTrait for CatchUpRecoverBlockHeaderFromDbPhase {
         _sync_handler: &SynchronizationProtocolHandler,
     ) {
         info!("start phase {:?}", self.name());
+        self.graph.sync_progress.reset(0, 0);
         self.recovered.store(false, AtomicOrdering::SeqCst);
         let recovered = self.recovered.clone();
         let graph = self.graph.clone();
@@ -276,6 +300,8 @@ impl SynchronizationPhaseTrait for CatchUpSyncBlockHeaderPhase {
         sync_handler: &SynchronizationProtocolHandler,
     ) {
         info!("start phase {:?}", self.name());
+        let best_epoch = self.graph.consensus.best_epoch_number();
+        self.graph.sync_progress.reset(best_epoch, 0);
         let (_, cur_era_genesis_height) =
             self.graph.get_genesis_hash_and_height_in_current_era();
         *sync_handler.latest_epoch_requested.lock() =
@@ -340,9 +366,21 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
         sync_handler: &SynchronizationProtocolHandler,
     ) {
         info!("start phase {:?}", self.name());
+        sync_handler.graph.sync_progress.reset(0, 0);
         sync_handler.graph.inner.write().locked_for_catchup = true;
-        while sync_handler.graph.is_consensus_worker_busy() {
-            thread::sleep(time::Duration::from_millis(100));
+        if sync_handler.graph.is_consensus_worker_busy() {
+            let wait_start = Instant::now();
+            info!(
+                "CatchUpCheckpointPhase: waiting for consensus worker to finish {} queued blocks",
+                sync_handler.graph.consensus_unprocessed_count(),
+            );
+            while sync_handler.graph.is_consensus_worker_busy() {
+                thread::sleep(time::Duration::from_millis(100));
+            }
+            info!(
+                "CatchUpCheckpointPhase: consensus worker drained in {:?}",
+                wait_start.elapsed(),
+            );
         }
         let current_era_genesis = sync_handler
             .graph
@@ -409,6 +447,13 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
             } else {
                 // consensus graph is reconstructed and we need to request more
                 // bodies
+                let remaining =
+                    self.graph.inner.read().block_to_fill_set.len() as u64;
+                self.graph.sync_progress.reset(0, remaining);
+                info!(
+                    "CatchUpFillBlockBodyPhase: need to download {} more block bodies after reconstruction",
+                    remaining,
+                );
                 sync_handler.request_block_bodies(io)
             }
         }
@@ -474,8 +519,15 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
                         full_state_space,
                     );
             }
-            self.graph.inner.write().block_to_fill_set =
+            let block_to_fill_set =
                 self.graph.consensus.get_blocks_needing_bodies();
+            let total_bodies = block_to_fill_set.len() as u64;
+            self.graph.inner.write().block_to_fill_set = block_to_fill_set;
+            self.graph.sync_progress.reset(0, total_bodies);
+            info!(
+                "CatchUpFillBlockBodyPhase: need to download {} block bodies",
+                total_bodies,
+            );
             sync_handler.request_block_bodies(io);
         }
     }
@@ -533,6 +585,10 @@ impl SynchronizationPhaseTrait for CatchUpSyncBlockPhase {
         sync_handler: &SynchronizationProtocolHandler,
     ) {
         info!("start phase {:?}", self.name());
+        let best_epoch = self.graph.consensus.best_epoch_number();
+        self.graph.sync_progress.reset(best_epoch, 0);
+        let executed_epoch = self.graph.consensus.executed_epoch_number();
+        self.graph.exec_progress.reset(executed_epoch, 0);
         let (_, cur_era_genesis_height) =
             self.graph.get_genesis_hash_and_height_in_current_era();
         *sync_handler.latest_epoch_requested.lock() =

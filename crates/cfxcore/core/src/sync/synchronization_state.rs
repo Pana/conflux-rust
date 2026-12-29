@@ -268,6 +268,21 @@ impl SynchronizationState {
                 Some(max) => Some(if x > max { x } else { max }),
             })
     }
+
+    /// Returns `(total_connected_peers, normal_phase_peers)`.
+    pub fn peer_counts(&self) -> (usize, usize) {
+        let peers = self.peers.read();
+        let total = peers.len();
+        let normal = peers
+            .values()
+            .filter(|p| {
+                p.read()
+                    .capabilities
+                    .contains(DynamicCapability::NormalPhase(true))
+            })
+            .count();
+        (total, normal)
+    }
 }
 
 #[derive(Default)]

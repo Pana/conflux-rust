@@ -9,6 +9,7 @@ mod state;
 #[cfg(test)]
 pub mod tests;
 
+mod sync_progress;
 mod synchronization_graph;
 mod synchronization_phases;
 mod synchronization_protocol_handler;
@@ -19,6 +20,7 @@ pub mod utils;
 pub use self::{
     error::Error,
     state::StateSyncConfiguration,
+    sync_progress::{format_duration, ProgressSnapshot, SyncProgress},
     synchronization_graph::{
         SharedSynchronizationGraph, SyncGraphConfig, SyncGraphStatistics,
         SynchronizationGraph, SynchronizationGraphInner,

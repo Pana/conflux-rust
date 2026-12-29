@@ -11,7 +11,7 @@ use std::{
         Arc,
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use cfx_parameters::consensus_internal::ELASTICITY_MULTIPLIER;
@@ -37,12 +37,18 @@ use primitives::{
 use crate::{
     block_data_manager::{BlockDataManager, BlockStatus},
     channel::Channel,
-    consensus::{pos_handler::PosVerifier, SharedConsensusGraph},
+    consensus::{
+        pos_handler::{PosProgress, PosVerifier},
+        SharedConsensusGraph,
+    },
     core_error::{BlockError, CoreError as Error},
     pow::{PowComputer, ProofOfWorkConfig},
     state_exposer::{SyncGraphBlockState, STATE_EXPOSER},
     statistics::SharedStatistics,
-    sync::synchronization_protocol_handler::FutureBlockContainer,
+    sync::{
+        sync_progress::SyncProgress,
+        synchronization_protocol_handler::FutureBlockContainer,
+    },
     verification::*,
     Notifications,
 };
@@ -1044,6 +1050,10 @@ pub struct SynchronizationGraph {
     /// Since the critical section is very short, a `Mutex` is enough.
     consensus_unprocessed_count: Arc<AtomicUsize>,
 
+    /// Number of block hashes sent into `new_block_hashes` and not yet drained
+    /// by the consensus worker thread.
+    consensus_channel_pending: Arc<AtomicUsize>,
+
     /// Channel used to send block hashes to `ConsensusGraph` and PubSub.
     /// Each element is <block_hash, ignore_body>
     new_block_hashes: Arc<Channel<H256>>,
@@ -1052,6 +1062,17 @@ pub struct SynchronizationGraph {
     pub future_blocks: FutureBlockContainer,
 
     machine: Arc<Machine>,
+
+    /// PoS verifier handle used for lock-free progress logging.
+    pos_verifier: Arc<PosVerifier>,
+
+    /// Progress tracker for sync phases (DB recovery, header/body/block sync,
+    /// snapshot chunk download).
+    pub sync_progress: Arc<SyncProgress>,
+
+    /// Progress tracker for execution catch-up (construct_pivot_state and
+    /// SyncBlock execution backlog).
+    pub exec_progress: Arc<SyncProgress>,
 
     /// Handle to the consensus worker thread; joined on drop.
     #[allow(unused)]
@@ -1092,6 +1113,7 @@ impl SynchronizationGraph {
         // It should not be initialized to `true` now, otherwise consensus
         // worker will be blocked on waiting the first block forever.
         let consensus_unprocessed_count = Arc::new(AtomicUsize::new(0));
+        let consensus_channel_pending = Arc::new(AtomicUsize::new(0));
         let mut consensus_receiver = notifications.new_block_hashes.subscribe();
         let inner = Arc::new(RwLock::new(
             SynchronizationGraphInner::with_genesis_block(
@@ -1110,6 +1132,8 @@ impl SynchronizationGraph {
         let worker_data_man = data_man.clone();
         let worker_consensus = consensus.clone();
         let worker_unprocessed_count = consensus_unprocessed_count.clone();
+        let worker_channel_pending = consensus_channel_pending.clone();
+        let worker_pos_verifier = pos_verifier.clone();
 
         // It receives `BLOCK_GRAPH_READY` blocks in order and handles them in
         // `ConsensusGraph`
@@ -1145,13 +1169,16 @@ impl SynchronizationGraph {
 
                         match maybe_item {
                             // FIXME: We need to investigate why duplicate hash may send to the consensus worker
-                            Ok(hash) => if !reverse_map.contains_key(&hash) {
+                            Ok(hash) => {
+                                worker_channel_pending
+                                    .fetch_sub(1, Ordering::Relaxed);
+                                if !reverse_map.contains_key(&hash) {
                                 debug!("Worker thread receive: block = {}", hash);
                                 let header = worker_data_man.block_header_by_hash(&hash).expect("Header must exist before sending to the consensus worker!");
 
                                 // start pos with an era advance.
-                                if !pos_started && pos_verifier.is_enabled_at_height(header.height() + worker_consensus.config().inner_conf.era_epoch_count) {
-                                    if let Err(e) = pos_verifier.initialize(worker_consensus.clone()) {
+                                if !pos_started && worker_pos_verifier.is_enabled_at_height(header.height() + worker_consensus.config().inner_conf.era_epoch_count) {
+                                    if let Err(e) = worker_pos_verifier.initialize(worker_consensus.clone()) {
                                         info!("PoS cannot be started at the expected height: e={}", e);
                                     } else {
                                         pos_started = true;
@@ -1170,7 +1197,7 @@ impl SynchronizationGraph {
                                         cnt += 1;
                                     }
                                 }
-                                if let Some(pivot_decision) = header.pos_reference().as_ref().and_then(|pos_reference| pos_verifier.get_pivot_decision(pos_reference)) {
+                                if let Some(pivot_decision) = header.pos_reference().as_ref().and_then(|pos_reference| worker_pos_verifier.get_pivot_decision(pos_reference)) {
                                     if let Some(v) = reverse_map.get_mut(&pivot_decision) {
                                         v.push(hash.clone());
                                         cnt += 1;
@@ -1185,7 +1212,7 @@ impl SynchronizationGraph {
                                 }
                             } else {
                                 warn!("Duplicate block = {} sent to the consensus worker", hash);
-                            },
+                            }},
                             Err(TryRecvError::Empty) => break 'inner,
                             Err(TryRecvError::Disconnected) => break 'outer,
                         }
@@ -1231,11 +1258,38 @@ impl SynchronizationGraph {
             consensus: consensus.clone(),
             statistics: statistics.clone(),
             consensus_unprocessed_count: consensus_unprocessed_count.clone(),
+            consensus_channel_pending,
             new_block_hashes: notifications.new_block_hashes.clone(),
             machine,
+            pos_verifier,
+            sync_progress: Arc::new(SyncProgress::new()),
+            exec_progress: Arc::new(SyncProgress::new()),
             consensus_worker_handle,
         };
         sync_graph
+    }
+
+    pub fn consensus_unprocessed_count(&self) -> usize {
+        self.consensus_unprocessed_count.load(Ordering::Relaxed)
+    }
+
+    pub fn consensus_channel_pending_count(&self) -> usize {
+        self.consensus_channel_pending.load(Ordering::Relaxed)
+    }
+
+    pub fn pos_progress(&self) -> Option<PosProgress> {
+        self.pos_verifier.latest_committed_progress()
+    }
+
+    /// Non-blocking snapshot of `(not_ready_frontier, pos_not_ready_frontier,
+    /// missing_bodies)`.
+    pub fn frontier_and_body_counts(&self) -> Option<(usize, usize, usize)> {
+        let inner = self.inner.try_read()?;
+        Some((
+            inner.not_ready_blocks_frontier.len(),
+            inner.pos_not_ready_blocks_frontier.len(),
+            inner.block_to_fill_set.len(),
+        ))
     }
 
     pub fn is_consortium(&self) -> bool { self.sync_config.is_consortium }
@@ -1273,7 +1327,9 @@ impl SynchronizationGraph {
     /// It tries to construct the consensus graph based on header
     /// information stored in db.
     pub fn recover_graph_from_db(&self) {
+        let start_time = Instant::now();
         info!("Start fast recovery of the block DAG from database");
+        self.sync_progress.reset(0, 0);
 
         // Recover the initial sequence number in consensus graph
         // based on the sequence number of genesis block in db.
@@ -1327,6 +1383,8 @@ impl SynchronizationGraph {
         // era but are missed in db. The missed blocks will be fetched from
         // peers.
         let mut missed_hashes = HashSet::new();
+        let mut recovered_count: u64 = 0;
+        let mut skipped_old_era: u64 = 0;
         while let Some(hash) = queue.pop_front() {
             if hash == genesis_hash {
                 // Genesis block is already in consensus graph.
@@ -1340,6 +1398,7 @@ impl SynchronizationGraph {
                 self.data_man.local_block_info_by_hash(&hash)
             {
                 if block_local_info.get_seq_num() < genesis_seq_num {
+                    skipped_old_era += 1;
                     debug!(
                         "Skip block {:?} before checkpoint: seq_num={}",
                         hash,
@@ -1371,6 +1430,10 @@ impl SynchronizationGraph {
                         visited_blocks.insert(referee);
                     }
                 }
+                recovered_count += 1;
+                self.sync_progress.set_current(recovered_count);
+                self.sync_progress
+                    .set_total(recovered_count + queue.len() as u64);
             } else {
                 missed_hashes.insert(hash);
             }
@@ -1381,7 +1444,15 @@ impl SynchronizationGraph {
             self.inner.read().not_ready_blocks_frontier.get_frontier()
         );
 
-        info!("Finish reconstructing the pivot chain of length {}, start to sync from peers", self.consensus.best_epoch_number());
+        info!(
+            "Finished recovering {} headers from DB (missed: {}, skipped_old_era: {}) in {:?}, pivot chain length {}, consensus_queue: {}, start to sync from peers",
+            recovered_count,
+            missed_hashes.len(),
+            skipped_old_era,
+            start_time.elapsed(),
+            self.consensus.best_epoch_number(),
+            self.consensus_unprocessed_count(),
+        );
     }
 
     /// Only headers already in the arena can receive a block body.
@@ -1515,6 +1586,8 @@ impl SynchronizationGraph {
 
                     self.consensus_unprocessed_count
                         .fetch_add(1, Ordering::SeqCst);
+                    self.consensus_channel_pending
+                        .fetch_add(1, Ordering::Relaxed);
                     assert!(
                         self.new_block_hashes
                             .send(inner.arena[index].block_header.hash(),),
@@ -1744,6 +1817,8 @@ impl SynchronizationGraph {
 
         self.consensus_unprocessed_count
             .fetch_add(1, Ordering::SeqCst);
+        self.consensus_channel_pending
+            .fetch_add(1, Ordering::Relaxed);
         assert!(self.new_block_hashes.send(h), "consensus receiver dropped");
 
         if inner.config.enable_state_expose {
@@ -2044,6 +2119,7 @@ impl SynchronizationGraph {
     /// Return `true` if we do not need to reconstruct consensus, or all blocks
     /// in the new consensus graph already have bodies.
     pub fn complete_filling_block_bodies(&self) -> bool {
+        let start = Instant::now();
         {
             let inner = &mut *self.inner.write();
 
@@ -2058,6 +2134,10 @@ impl SynchronizationGraph {
                         && inner.arena[*index].block_ready
                 })
                 .collect();
+            info!(
+                "Block bodies are filled, start verifying {} received block bodies",
+                received.len()
+            );
             let mut invalid_frontier = Vec::new();
             for index in received {
                 if let Err(e) = inner
@@ -2074,6 +2154,11 @@ impl SynchronizationGraph {
             let invalid_set =
                 self.propagate_graph_status(inner, invalid_frontier);
             inner.process_invalid_blocks(&invalid_set);
+            info!(
+                "Finish verifying received block bodies in {:?}, {} invalid blocks",
+                start.elapsed(),
+                invalid_set.len()
+            );
 
             // Iterating over `hash_to_arena_indices` might be more efficient
             // than iterating over `arena`.
@@ -2137,8 +2222,17 @@ impl SynchronizationGraph {
                 }
             }
         }
+        info!(
+            "Start constructing pivot chain state (see `construct_pivot_state` logs for progress)"
+        );
+        let construct_start = Instant::now();
         self.consensus.construct_pivot_state();
         self.inner.write().locked_for_catchup = false;
+        info!(
+            "Finish constructing pivot chain state in {:?}, completing block bodies took {:?} in total",
+            construct_start.elapsed(),
+            start.elapsed()
+        );
         true
     }
 

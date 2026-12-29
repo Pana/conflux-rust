@@ -82,6 +82,10 @@ impl SnapshotManifestManager {
         manager
     }
 
+    pub fn num_chunk_boundaries(&self) -> usize { self.chunk_boundaries.len() }
+
+    pub fn num_active_peers(&self) -> usize { self.active_peers.len() }
+
     pub fn handle_snapshot_manifest_response(
         &mut self, ctx: &Context, response: SnapshotManifestResponse,
         request: &SnapshotManifestRequest,

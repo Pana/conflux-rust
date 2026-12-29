@@ -30,9 +30,37 @@ use primitives::EpochId;
 use std::{
     collections::HashSet,
     fmt::{Debug, Formatter},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
+
+/// Read-only snapshot of `SnapshotChunkSync` progress for periodic logging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotSyncStage {
+    Inactive,
+    RequestingCandidates {
+        pending_peers: usize,
+    },
+    StartCandidateSync,
+    DownloadingManifest {
+        chunk_boundaries: usize,
+        active_peers: usize,
+        elapsed_secs: u64,
+    },
+    DownloadingChunks {
+        downloaded: usize,
+        total: usize,
+        in_flight: usize,
+        active_peers: usize,
+        elapsed_secs: u64,
+    },
+    FinalizingRestoration,
+    Completed,
+    Invalid,
+}
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum Status {
@@ -193,6 +221,7 @@ impl Debug for Inner {
 pub struct SnapshotChunkSync {
     inner: Arc<RwLock<Inner>>,
     config: StateSyncConfiguration,
+    finalizing_restoration: AtomicBool,
 }
 
 impl SnapshotChunkSync {
@@ -200,10 +229,67 @@ impl SnapshotChunkSync {
         SnapshotChunkSync {
             inner: Default::default(),
             config,
+            finalizing_restoration: AtomicBool::new(false),
         }
     }
 
     pub fn status(&self) -> Status { self.inner.read().status }
+
+    /// Non-blocking snapshot of the current state-sync stage.
+    pub fn progress_stage(&self) -> Option<SnapshotSyncStage> {
+        if self.finalizing_restoration.load(Ordering::Relaxed) {
+            return Some(SnapshotSyncStage::FinalizingRestoration);
+        }
+        let inner = self.inner.try_read()?;
+        let stage = match inner.status {
+            Status::Inactive => SnapshotSyncStage::Inactive,
+            Status::RequestingCandidates => {
+                SnapshotSyncStage::RequestingCandidates {
+                    pending_peers: inner
+                        .sync_candidate_manager
+                        .pending_peers()
+                        .len(),
+                }
+            }
+            Status::StartCandidateSync => SnapshotSyncStage::StartCandidateSync,
+            Status::DownloadingManifest(started) => {
+                let (chunk_boundaries, active_peers) = inner
+                    .manifest_manager
+                    .as_ref()
+                    .map_or((0, 0), |m| {
+                        (m.num_chunk_boundaries(), m.num_active_peers())
+                    });
+                SnapshotSyncStage::DownloadingManifest {
+                    chunk_boundaries,
+                    active_peers,
+                    elapsed_secs: started.elapsed().as_secs(),
+                }
+            }
+            Status::DownloadingChunks(started) => {
+                let (downloaded, total, in_flight, active_peers) = inner
+                    .chunk_manager
+                    .as_ref()
+                    .map_or((0, 0, 0, 0), |m| {
+                        (
+                            m.num_downloaded(),
+                            m.total_chunks(),
+                            m.num_downloading(),
+                            m.num_active_peers(),
+                        )
+                    });
+                SnapshotSyncStage::DownloadingChunks {
+                    downloaded,
+                    total,
+                    in_flight,
+                    active_peers,
+                    elapsed_secs: started.elapsed().as_secs(),
+                }
+            }
+            Status::Completed => SnapshotSyncStage::Completed,
+            Status::Invalid => SnapshotSyncStage::Invalid,
+        };
+        Some(stage)
+    }
 
     pub fn handle_snapshot_manifest_response(
         &self, ctx: &Context, response: SnapshotManifestResponse,
@@ -267,7 +353,12 @@ impl SnapshotChunkSync {
         }
 
         if let Some(chunk_manager) = &mut inner.chunk_manager {
-            if chunk_manager.add_chunk(ctx, chunk_key, chunk)? {
+            if chunk_manager.add_chunk(
+                ctx,
+                chunk_key,
+                chunk,
+                &self.finalizing_restoration,
+            )? {
                 // Once the status becomes Completed, it will never be changed
                 // to another status, and all the related fields
                 // (snapshot_id, trust_blame_block, receipts, e.t.c.)
@@ -284,7 +375,7 @@ impl SnapshotChunkSync {
                 chunk_key, inner.status
             );
         }
-        info!("sync state progress: {:?}", *inner);
+        debug!("sync state progress: {:?}", *inner);
         Ok(())
     }
 

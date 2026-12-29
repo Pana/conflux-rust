@@ -39,7 +39,10 @@ use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use parking_lot::{Mutex, RwLock};
 use primitives::EpochId;
 
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
 
 /// ConsensusGraph is a layer on top of SynchronizationGraph. A SyncGraph
 /// collect all blocks that the client has received so far, but a block can only
@@ -74,6 +77,8 @@ pub struct ConsensusGraph {
     /// The epoch id of the remotely synchronized state.
     /// This is always `None` for archive nodes.
     pub synced_epoch_id: Mutex<Option<EpochId>>,
+    /// Target height while `construct_pivot_state` is running; `0` otherwise.
+    construct_pivot_state_target_height: Arc<AtomicU64>,
     pub config: ConsensusConfig,
     pub params: CommonParams,
 }
@@ -124,6 +129,7 @@ impl ConsensusGraph {
         );
         let confirmation_meter = ConfirmationMeter::new();
 
+        let construct_pivot_state_target_height = Arc::new(AtomicU64::new(0));
         let graph = ConsensusGraph {
             inner,
             txpool: txpool.clone(),
@@ -140,11 +146,13 @@ impl ConsensusGraph {
                 node_type,
                 pos_verifier,
                 pivot_hint,
+                construct_pivot_state_target_height.clone(),
             ),
             confirmation_meter,
             best_info: RwLock::new(Arc::new(Default::default())),
             ready_for_mining: AtomicBool::new(false),
             synced_epoch_id: Default::default(),
+            construct_pivot_state_target_height,
             config: conf,
             params,
         };
@@ -203,6 +211,19 @@ impl ConsensusGraph {
     pub fn data_manager(&self) -> &Arc<BlockDataManager> { &self.data_man }
 
     pub fn tx_pool(&self) -> &SharedTransactionPool { &self.txpool }
+
+    pub fn executed_epoch_number(&self) -> u64 {
+        self.data_man.state_availability_boundary.read().upper_bound
+    }
+
+    pub fn pending_execution_epoch_count(&self) -> usize {
+        self.executor.pending_epoch_count()
+    }
+
+    pub fn construct_pivot_state_target_height(&self) -> u64 {
+        self.construct_pivot_state_target_height
+            .load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for ConsensusGraph {

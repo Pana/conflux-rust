@@ -195,6 +195,18 @@ impl RequestManager {
             .len() as u64
     }
 
+    pub fn num_headers_in_flight(&self) -> usize {
+        self.inflight_keys.read(msgid::GET_BLOCK_HEADERS).len()
+    }
+
+    pub fn num_blocks_in_flight(&self) -> usize {
+        self.inflight_keys.read(msgid::GET_BLOCKS).len()
+    }
+
+    pub fn num_waiting_requests(&self) -> usize {
+        self.waiting_requests.try_lock().map_or(0, |w| w.len())
+    }
+
     pub fn in_flight_blocks(&self) -> HashSet<H256> {
         self.inflight_keys
             .read(msgid::GET_BLOCKS)

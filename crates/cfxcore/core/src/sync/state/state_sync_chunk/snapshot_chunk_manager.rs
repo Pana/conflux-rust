@@ -16,8 +16,15 @@ use primitives::MerkleHash;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::{Debug, Formatter},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+struct ClearFlagOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ClearFlagOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(false, Ordering::Relaxed); }
+}
 
 pub struct SnapshotChunkManager {
     pub snapshot_candidate: SnapshotSyncCandidate,
@@ -80,6 +87,11 @@ impl SnapshotChunkManager {
             restorer,
             intermediate_trie_root_merkle,
         };
+        info!(
+            "Snapshot chunk download started: total_chunks={}, active_peers={}",
+            chunk_manager.total_chunks(),
+            chunk_manager.num_active_peers(),
+        );
         chunk_manager.request_chunks(ctx);
         Ok(chunk_manager)
     }
@@ -89,6 +101,7 @@ impl SnapshotChunkManager {
     /// reconstructed. Return `Ok(false)` if there are chunks missing.
     pub fn add_chunk(
         &mut self, ctx: &Context, chunk_key: ChunkKey, chunk: Chunk,
+        finalizing_restoration: &AtomicBool,
     ) -> StorageResult<bool> {
         // If a response is in `downloading_chunks`, we can process
         // it regardless of our current status, because we allow chunk requests
@@ -114,7 +127,13 @@ impl SnapshotChunkManager {
         // begin to restore if all chunks downloaded
         if self.downloading_chunks.is_empty() && self.pending_chunks.is_empty()
         {
-            debug!("Snapshot chunks are all downloaded",);
+            info!(
+                "All {} snapshot chunks downloaded, finalizing snapshot restoration...",
+                self.num_downloaded
+            );
+            finalizing_restoration.store(true, Ordering::Relaxed);
+            let _clear = ClearFlagOnDrop(finalizing_restoration);
+            let restore_start = Instant::now();
 
             // start to restore and update status
             self.restorer.finalize_restoration(
@@ -123,6 +142,10 @@ impl SnapshotChunkManager {
                 self.parent_snapshot_info.clone(),
                 self.intermediate_trie_root_merkle.clone(),
             )?;
+            info!(
+                "Snapshot restoration finalized in {:?}",
+                restore_start.elapsed()
+            );
             return Ok(true);
         }
         self.request_chunks(ctx);
@@ -216,6 +239,18 @@ impl SnapshotChunkManager {
     fn note_failure(&mut self, node_id: &NodeId) {
         self.active_peers.remove(node_id);
     }
+
+    pub fn total_chunks(&self) -> usize {
+        self.pending_chunks.len()
+            + self.downloading_chunks.len()
+            + self.num_downloaded
+    }
+
+    pub fn num_downloaded(&self) -> usize { self.num_downloaded }
+
+    pub fn num_downloading(&self) -> usize { self.downloading_chunks.len() }
+
+    pub fn num_active_peers(&self) -> usize { self.active_peers.len() }
 }
 
 impl Debug for SnapshotChunkManager {

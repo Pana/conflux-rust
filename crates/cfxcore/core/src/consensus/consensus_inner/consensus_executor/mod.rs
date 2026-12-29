@@ -10,7 +10,7 @@ use std::{
     convert::From,
     fmt::{Debug, Formatter},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc::{channel, RecvError, Sender, TryRecvError},
         Arc,
     },
@@ -177,6 +177,10 @@ pub struct ConsensusExecutor {
     /// The state indicating whether the thread should be stopped
     stopped: AtomicBool,
 
+    /// Number of `ExecuteEpoch` tasks enqueued via `enqueue_epoch` and not yet
+    /// dequeued by the background execution worker.
+    pending_epoch_count: Arc<AtomicUsize>,
+
     /// The handler to provide functions to handle `ExecutionTask` and execute
     /// transactions It is used both asynchronously by `self.thread` and
     /// synchronously by the executor itself
@@ -204,10 +208,12 @@ impl ConsensusExecutor {
         ));
         let (sender, receiver) = channel();
 
+        let pending_epoch_count = Arc::new(AtomicUsize::new(0));
         let executor_raw = ConsensusExecutor {
             thread: Mutex::new(None),
             sender: Mutex::new(sender),
             stopped: AtomicBool::new(false),
+            pending_epoch_count: pending_epoch_count.clone(),
             handler: handler.clone(),
             consensus_graph_bench_mode: bench_mode,
         };
@@ -233,17 +239,17 @@ impl ConsensusExecutor {
                     Some(ExecutionTask::ExecuteEpoch(task))
                 };
 
-                let maybe_task = {
+                let (maybe_task, from_channel) = {
                     // Here we use `try_write` because some thread
                     // may wait for execution results while holding the
                     // Consensus Inner lock, if we wait on
                     // inner lock here we may get deadlock.
                     match receiver.try_recv() {
-                        Ok(task) => Some(task),
+                        Ok(task) => (Some(task), true),
                         Err(TryRecvError::Empty) => {
                             // The channel is empty, so we try to optimistically
                             // get later epochs to execute.
-                            get_optimistic_task()
+                            (get_optimistic_task(), false)
                         }
                         Err(TryRecvError::Disconnected) => {
                             info!("Channel disconnected, stop thread");
@@ -251,8 +257,8 @@ impl ConsensusExecutor {
                         }
                     }
                 };
-                let task = match maybe_task {
-                    Some(task) => task,
+                let (task, from_channel) = match maybe_task {
+                    Some(task) => (task, from_channel),
                     None => {
                         //  Even optimistic tasks are all finished, so we block
                         // and wait for  new execution
@@ -262,7 +268,7 @@ impl ConsensusExecutor {
                         // case, so this waiting will
                         // not prevent new optimistic tasks from being executed.
                         match receiver.recv() {
-                            Ok(task) => task,
+                            Ok(task) => (task, true),
                             Err(RecvError) => {
                                 info!("Channel receive error, stop thread");
                                 break;
@@ -270,9 +276,14 @@ impl ConsensusExecutor {
                         }
                     }
                 };
+                let is_enqueued_epoch = from_channel
+                    && matches!(task, ExecutionTask::ExecuteEpoch(_));
                 if !handler.handle_execution_work(task) {
                     // `task` is `Stop`, so just stop.
                     break;
+                }
+                if is_enqueued_epoch {
+                    pending_epoch_count.fetch_sub(1, Relaxed);
                 }
             })
             .expect("Cannot fail");
@@ -601,13 +612,22 @@ impl ConsensusExecutor {
     /// holding inner lock.
     pub fn enqueue_epoch(&self, task: EpochExecutionTask) -> bool {
         if !self.consensus_graph_bench_mode {
-            self.sender
+            let sent = self
+                .sender
                 .lock()
                 .send(ExecutionTask::ExecuteEpoch(task))
-                .is_ok()
+                .is_ok();
+            if sent {
+                self.pending_epoch_count.fetch_add(1, Relaxed);
+            }
+            sent
         } else {
             true
         }
+    }
+
+    pub fn pending_epoch_count(&self) -> usize {
+        self.pending_epoch_count.load(Relaxed)
     }
 
     /// Execute the epoch synchronously

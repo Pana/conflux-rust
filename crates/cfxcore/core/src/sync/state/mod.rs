@@ -9,5 +9,5 @@ mod state_sync_manifest;
 pub mod storage;
 
 pub use self::snapshot_chunk_sync::{
-    SnapshotChunkSync, StateSyncConfiguration, Status,
+    SnapshotChunkSync, SnapshotSyncStage, StateSyncConfiguration, Status,
 };

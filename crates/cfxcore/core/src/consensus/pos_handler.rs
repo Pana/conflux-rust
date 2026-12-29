@@ -96,6 +96,13 @@ pub trait PosInterface: Send + Sync {
     fn cached_db(&self) -> &Arc<CachedPosLedgerDB>;
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PosProgress {
+    pub epoch: u64,
+    pub round: u64,
+    pub pivot_decision: H256,
+}
+
 #[allow(unused)]
 pub struct PosBlock {
     hash: PosBlockId,
@@ -301,6 +308,18 @@ impl PosHandler {
 
     pub fn get_latest_pos_reference(&self) -> PosBlockId {
         self.pos().latest_block()
+    }
+
+    /// Return the latest committed PoS block's `(epoch, round, pivot_decision)`,
+    /// or `None` if PoS has not been initialized yet. Used for logging.
+    pub fn latest_committed_progress(&self) -> Option<PosProgress> {
+        let pos = self.pos.get()?;
+        let block = pos.get_committed_block(&pos.latest_block())?;
+        Some(PosProgress {
+            epoch: block.epoch,
+            round: block.round,
+            pivot_decision: block.pivot_decision,
+        })
     }
 
     pub fn get_pos_view(&self, h: &PosBlockId) -> Option<u64> {
